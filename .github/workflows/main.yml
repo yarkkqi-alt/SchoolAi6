@@ -1,0 +1,94 @@
+name: Build SchoolAI APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path to project ZIP in repository"
+        required: false
+        default: "SchoolAI_0641_Project.zip"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare project
+        env:
+          ZIP_PATH: ${{ inputs.zip_path }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, stat, zipfile
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          archive = (root / os.environ.get("ZIP_PATH", "")).resolve()
+          if not archive.is_relative_to(root):
+              raise SystemExit("ZIP must be inside the repository")
+          if archive.is_file():
+              dest = pathlib.Path(os.environ["RUNNER_TEMP"]) / "schoolai-src"
+              dest.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(archive) as z:
+                  if sum(i.file_size for i in z.infolist()) > 1_000_000_000:
+                      raise SystemExit("ZIP is too large")
+                  for item in z.infolist():
+                      target = (dest / item.filename).resolve()
+                      if not target.is_relative_to(dest.resolve()) or stat.S_ISLNK(item.external_attr >> 16):
+                          raise SystemExit("Unsafe ZIP entry")
+                  z.extractall(dest)
+              candidates = [p.parent for p in dest.rglob("settings.gradle")
+                            if (p.parent / "app/build.gradle").is_file()]
+              if len(candidates) != 1:
+                  raise SystemExit("Expected exactly one Android project in ZIP")
+              project = candidates[0]
+          elif (root / "settings.gradle").is_file() and (root / "app/build.gradle").is_file():
+              project = root
+          else:
+              raise SystemExit("Upload the project ZIP or extract the project at repository root")
+          # Use a stable toolchain compatible with compileSdk 36 on the runner.
+          p = project / "build.gradle"
+          p.write_text(p.read_text(encoding="utf-8").replace("version '8.9.1'", "version '8.10.1'"), encoding="utf-8")
+          p = project / "app/build.gradle"
+          s = p.read_text(encoding="utf-8")
+          s = s.replace("ndkVersion '30.0.16248370'", "ndkVersion '28.2.13676358'")
+          s = s.replace("version '3.31.6'", "version '3.22.1'")
+          p.write_text(s, encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("PROJECT_DIR=" + str(project) + "\n")
+          print("Project:", project)
+          PY
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358 cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build debug APK
+        run: |
+          gradle -p "$PROJECT_DIR" --no-daemon --stacktrace :app:assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" "$GITHUB_WORKSPACE/apk-output/SchoolAI-debug.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SchoolAI-debug-APK
+          path: apk-output/SchoolAI-debug.apk
+          if-no-files-found: error
+          retention-days: 14
